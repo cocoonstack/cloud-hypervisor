@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(feature = "fw_cfg")]
 use std::ffi;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::ops::Deref;
@@ -336,6 +336,15 @@ pub enum Error {
     /// Error updating file descriptors.
     #[error("Error updating file descriptors")]
     FdUpdate(#[from] UpdateFdsError),
+
+    #[error("A diff snapshot cannot use mode Delta")]
+    DiffSnapshotDelta,
+
+    #[error("A diff snapshot must target its series directory {0}")]
+    DiffSnapshotDirectory(String),
+
+    #[error("Memory layout changed since the snapshot series started, take a full snapshot")]
+    DiffSnapshotLayoutChanged,
 }
 pub type Result<T> = result::Result<T, Error>;
 
@@ -2700,6 +2709,20 @@ impl Vm {
         self.memory_manager.lock().unwrap().memory_range_table(mode)
     }
 
+    pub fn set_snapshot_diff_count(&mut self, count: u32) {
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .set_snapshot_diff_count(count);
+    }
+
+    pub fn set_diff_snapshot_ranges(&mut self, table: MemoryRangeTable) {
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .set_diff_snapshot_ranges(table);
+    }
+
     pub fn guest_memory(&self) -> GuestMemory {
         self.memory_manager.lock().unwrap().guest_memory()
     }
@@ -3090,78 +3113,100 @@ impl Snapshottable for Vm {
     }
 }
 
+// With `replace` the file is synced under a temporary name and the returned
+// rename installs it; otherwise the file must not exist yet.
+fn store_snapshot_file(
+    destination_url: &str,
+    name: &str,
+    bytes: &[u8],
+    replace: bool,
+    create_error: fn(PathBuf, io::Error) -> MigrationError,
+    write_error: fn(PathBuf, io::Error) -> MigrationError,
+) -> result::Result<Option<(PathBuf, PathBuf)>, MigratableError> {
+    let mut final_path = url_to_path(destination_url)?;
+    final_path.push(name);
+    let write_path = if replace {
+        let tmp = final_path.with_extension("tmp");
+        let _ = fs::remove_file(&tmp);
+        tmp
+    } else {
+        final_path.clone()
+    };
+    let send_error = |e: MigrationError| MigratableError::MigrateSend(e.into());
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&write_path)
+        .map_err(|source| send_error(create_error(write_path.clone(), source)))?;
+    file.write_all(bytes)
+        .map_err(|source| send_error(write_error(write_path.clone(), source)))?;
+    if replace {
+        file.sync_all().map_err(|source| {
+            send_error(MigrationError::SyncFile {
+                path: write_path.clone(),
+                source,
+            })
+        })?;
+        return Ok(Some((write_path, final_path)));
+    }
+    Ok(None)
+}
+
 impl Transportable for Vm {
     fn send(
         &self,
         snapshot: &Snapshot,
         destination_url: &str,
     ) -> result::Result<(), MigratableError> {
-        let mut snapshot_config_path = url_to_path(destination_url)?;
-        snapshot_config_path.push(SNAPSHOT_CONFIG_FILE);
+        let replace = self.memory_manager.lock().unwrap().diff_snapshot_active();
+        let send_memory = || match snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
+            Some(memory_manager_snapshot) => self
+                .memory_manager
+                .lock()
+                .unwrap()
+                .send(&memory_manager_snapshot.clone(), destination_url),
+            None => Err(MigratableError::Restore(
+                MigrationError::MissingMemoryManagerSnapshot.into(),
+            )),
+        };
 
-        // Create the snapshot config file
-        let mut snapshot_config_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&snapshot_config_path)
-            .map_err(|source| MigrationError::CreateConfig {
-                path: snapshot_config_path.clone(),
-                source,
-            })
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        // a diff file lands before the state that counts it
+        if replace {
+            send_memory()?;
+        }
 
-        // Serialize and write the snapshot config
         let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
             .map_err(MigrationError::SerializeConfig)
             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        let config_rename = store_snapshot_file(
+            destination_url,
+            SNAPSHOT_CONFIG_FILE,
+            vm_config.as_bytes(),
+            replace,
+            |path, source| MigrationError::CreateConfig { path, source },
+            |path, source| MigrationError::WriteConfig { path, source },
+        )?;
 
-        snapshot_config_file
-            .write_all(vm_config.as_bytes())
-            .map_err(|source| MigrationError::WriteConfig {
-                path: snapshot_config_path,
-                source,
-            })
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        let mut snapshot_state_path = url_to_path(destination_url)?;
-        snapshot_state_path.push(SNAPSHOT_STATE_FILE);
-
-        // Create the snapshot state file
-        let mut snapshot_state_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&snapshot_state_path)
-            .map_err(|source| MigrationError::CreateState {
-                path: snapshot_state_path.clone(),
-                source,
-            })
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        // Serialize and write the snapshot state
         let vm_state = serde_json::to_vec(snapshot)
             .map_err(MigrationError::SerializeState)
             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        let state_rename = store_snapshot_file(
+            destination_url,
+            SNAPSHOT_STATE_FILE,
+            &vm_state,
+            replace,
+            |path, source| MigrationError::CreateState { path, source },
+            |path, source| MigrationError::WriteState { path, source },
+        )?;
+        for (from, to) in config_rename.into_iter().chain(state_rename) {
+            fs::rename(&from, &to)
+                .map_err(|source| MigrationError::RenameFile { from, to, source })
+                .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        }
 
-        snapshot_state_file
-            .write_all(&vm_state)
-            .map_err(|source| MigrationError::WriteState {
-                path: snapshot_state_path,
-                source,
-            })
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        // Tell the memory manager to also send/write its own snapshot.
-        if let Some(memory_manager_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
-            self.memory_manager
-                .lock()
-                .unwrap()
-                .send(&memory_manager_snapshot.clone(), destination_url)?;
-        } else {
-            return Err(MigratableError::Restore(
-                MigrationError::MissingMemoryManagerSnapshot.into(),
-            ));
+        if !replace {
+            send_memory()?;
         }
 
         Ok(())
