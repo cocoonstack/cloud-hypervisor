@@ -3091,6 +3091,17 @@ pub enum SnapshotMode {
     Delta,
 }
 
+/// Type of a VM snapshot: full memory dump or dirty-pages-only delta.
+#[derive(Copy, Clone, Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VmSnapshotType {
+    /// Complete guest memory dump.
+    #[default]
+    Full,
+    /// Pages dirtied since the previous snapshot; the first diff is a full baseline.
+    Diff,
+}
+
 #[derive(Clone, Deserialize, Serialize, Default, Debug)]
 pub struct VmSnapshotConfig {
     /// The snapshot destination URL
@@ -3098,6 +3109,8 @@ pub struct VmSnapshotConfig {
     /// The snapshot mode
     #[serde(default)]
     pub mode: SnapshotMode,
+    #[serde(default)]
+    pub snapshot_type: VmSnapshotType,
 }
 
 #[derive(Debug, Error)]
@@ -9388,5 +9401,22 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
         assert!(both.items.item_list[0].file.is_some());
         assert!(both.items.item_list[0].string.is_some());
         Ok(())
+    }
+
+    #[test]
+    fn test_vm_snapshot_config_snapshot_type() {
+        let config: VmSnapshotConfig =
+            serde_json::from_str(r#"{"destination_url": "file:///foo"}"#).unwrap();
+        assert_eq!(config.snapshot_type, VmSnapshotType::Full);
+
+        let config: VmSnapshotConfig =
+            serde_json::from_str(r#"{"destination_url": "file:///foo", "snapshot_type": "diff"}"#)
+                .unwrap();
+        assert_eq!(config.snapshot_type, VmSnapshotType::Diff);
+
+        serde_json::from_str::<VmSnapshotConfig>(
+            r#"{"destination_url": "file:///foo", "snapshot_type": "bogus"}"#,
+        )
+        .unwrap_err();
     }
 }
