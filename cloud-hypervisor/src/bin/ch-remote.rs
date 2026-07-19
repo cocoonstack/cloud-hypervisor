@@ -469,9 +469,10 @@ fn rest_api_do_command(
         }
         Command::Snapshot {
             destination_url,
+            diff,
             mode,
         } => {
-            let snapshot_config = snapshot_config(destination_url, mode.as_deref());
+            let snapshot_config = snapshot_config(destination_url, mode.as_deref(), *diff);
             simple_api_command(socket, "PUT", "snapshot", Some(&snapshot_config))
                 .map_err(Error::HttpApiClient)
         }
@@ -608,9 +609,10 @@ fn dbus_api_do_command(
         }
         Command::Snapshot {
             destination_url,
+            diff,
             mode,
         } => {
-            let snapshot_config = snapshot_config(destination_url, mode.as_deref());
+            let snapshot_config = snapshot_config(destination_url, mode.as_deref(), *diff);
             proxy.api_vm_snapshot(&snapshot_config)
         }
         Command::Restore { .. } => proxy.api_vm_restore(fd_request_body.as_deref().unwrap()),
@@ -755,12 +757,17 @@ fn add_vsock_config(config: &str) -> Result<String, Error> {
     Ok(vsock_config)
 }
 
-fn snapshot_config(url: &str, mode: Option<&str>) -> String {
+fn snapshot_config(url: &str, mode: Option<&str>, diff: bool) -> String {
     let snapshot_config = api::VmSnapshotConfig {
         destination_url: String::from(url),
         mode: match mode {
             Some("delta") => config::SnapshotMode::Delta,
             _ => config::SnapshotMode::Full,
+        },
+        snapshot_type: if diff {
+            api::VmSnapshotType::Diff
+        } else {
+            api::VmSnapshotType::Full
         },
     };
 
@@ -1016,6 +1023,11 @@ enum Command {
         destination_url: String,
         #[arg(
             long,
+            help = "Write only pages dirtied since the previous snapshot; the first --diff takes a full baseline and starts dirty tracking"
+        )]
+        diff: bool,
+        #[arg(
+            long,
             value_parser = ["full", "delta"],
             help = "full writes all guest memory, delta writes only the pages changed since a copyonwrite restore (default: full)"
         )]
@@ -1212,14 +1224,14 @@ mod tests {
                 vec!["snapshot", "file:///tmp/snapshot"],
                 "PUT /api/v1/vm.snapshot HTTP/1.1",
                 Some(
-                    serde_json::json!({"destination_url": "file:///tmp/snapshot", "mode": "Full"}),
+                    serde_json::json!({"destination_url": "file:///tmp/snapshot", "mode": "Full", "snapshot_type": "full"}),
                 ),
             ),
             (
                 vec!["snapshot", "--mode", "delta", "file:///tmp/snapshot"],
                 "PUT /api/v1/vm.snapshot HTTP/1.1",
                 Some(
-                    serde_json::json!({"destination_url": "file:///tmp/snapshot", "mode": "Delta"}),
+                    serde_json::json!({"destination_url": "file:///tmp/snapshot", "mode": "Delta", "snapshot_type": "full"}),
                 ),
             ),
         ] {

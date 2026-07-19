@@ -1850,6 +1850,14 @@ components:
           type: string
         mode:
           $ref: "#/components/schemas/SnapshotMode"
+        snapshot_type:
+          type: string
+          enum: [full, diff]
+          default: full
+          description:
+            With "diff", only pages dirtied since the previous snapshot of the
+            series are written; the first "diff" takes a full baseline and
+            starts dirty tracking.
 
     SnapshotMode:
       type: string
