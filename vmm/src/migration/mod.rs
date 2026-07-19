@@ -109,6 +109,21 @@ pub(crate) enum Error {
         source: io::Error,
     },
 
+    #[error("Error syncing snapshot file {path:?}")]
+    SyncFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("Error renaming snapshot file {from:?} to {to:?}")]
+    RenameFile {
+        from: PathBuf,
+        to: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("Missing memory manager snapshot")]
     MissingMemoryManagerSnapshot,
 
