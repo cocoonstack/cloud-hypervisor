@@ -14,13 +14,12 @@ use vm_device::PciBarType;
 use vm_migration::{MigratableError, Pausable, Snapshot, Snapshottable};
 
 use crate::MsixConfig;
-use crate::device::BarReprogrammingParams;
+use crate::device::{BarRelocation, BarReprogrammingParams, InstallParams, ReleaseParams};
 
 // The number of 32bit registers in the config space, 4096 bytes.
 const NUM_CONFIGURATION_REGISTERS: usize = 1024;
 
 pub(crate) const COMMAND_REG: usize = 1;
-pub(crate) const COMMAND_REG_IO_SPACE_MASK: u32 = 0x0000_0001;
 pub(crate) const COMMAND_REG_MEMORY_SPACE_MASK: u32 = 0x0000_0002;
 const STATUS_REG: usize = 1;
 const STATUS_REG_CAPABILITIES_USED_MASK: u32 = 0x0010_0000;
@@ -1067,9 +1066,9 @@ impl PciConfiguration {
         reg_idx: usize,
         offset: u64,
         data: &[u8],
-    ) -> Vec<BarReprogrammingParams> {
+    ) -> BarRelocation {
         if offset as usize + data.len() > 4 {
-            return Vec::new();
+            return BarRelocation::default();
         }
 
         // Handle potential write to MSI-X message control register
@@ -1117,39 +1116,36 @@ impl PciConfiguration {
             self.enqueue_bar_reprogramming(param);
         }
 
-        self.drain_pending_bar_reprogram()
+        let mut reloc = BarRelocation::default();
+        self.drain_pending_relocation(&mut reloc);
+        reloc
     }
 
-    // Return the pending BAR moves whose address space decoding is enabled
-    pub(crate) fn drain_pending_bar_reprogram(&mut self) -> Vec<BarReprogrammingParams> {
-        if self.pending_bar_reprogram.is_empty() {
-            return Vec::new();
-        }
-
-        let command = self.read_config_register(COMMAND_REG);
-        let (ready, pending): (Vec<_>, Vec<_>) = mem::take(&mut self.pending_bar_reprogram)
-            .into_iter()
-            .partition(|param| {
-                let decode = if param.region_type == PciBarRegionType::IoRegion {
-                    COMMAND_REG_IO_SPACE_MASK
-                } else {
-                    COMMAND_REG_MEMORY_SPACE_MASK
-                };
-                command & decode == decode
-            });
-        self.pending_bar_reprogram = pending;
-
-        if !ready.is_empty() {
-            info!("BAR reprogramming parameter is returned: {ready:x?}");
-        }
+    /// Add the pending BAR moves to `reloc` once memory decoding (MSE) is
+    /// enabled.
+    pub(crate) fn drain_pending_relocation(&mut self, reloc: &mut BarRelocation) {
         if !self.pending_bar_reprogram.is_empty() {
-            info!(
-                "Decoding is disabled. No BAR reprogramming parameter is returned: {:x?}",
-                self.pending_bar_reprogram
-            );
+            if self.read_config_register(COMMAND_REG) & COMMAND_REG_MEMORY_SPACE_MASK
+                == COMMAND_REG_MEMORY_SPACE_MASK
+            {
+                for params in self.pending_bar_reprogram.drain(..) {
+                    let bar_idx = params
+                        .bar_idx
+                        .expect("bar_idx is set on detection and on restore");
+                    reloc.release.push(ReleaseParams { bar_idx });
+                    reloc.install.push(InstallParams {
+                        bar_idx,
+                        new_base: params.new_base,
+                    });
+                }
+                info!("BAR relocation plan: {reloc:x?}");
+            } else {
+                info!(
+                    "MSE bit is disabled. No BAR relocation plan is returned: {:x?}",
+                    self.pending_bar_reprogram
+                );
+            }
         }
-
-        ready
     }
 
     pub fn read_config_register(&self, reg_idx: usize) -> u32 {
@@ -1567,8 +1563,8 @@ mod tests {
 
         // A move lands on the aligned address.
         let reprogram = cfg.write_config_register(BAR0_REG, 0, &0xd008_0000u32.to_le_bytes());
-        assert_eq!(reprogram.len(), 1);
-        assert_eq!(reprogram[0].new_base, 0xd000_0000);
+        assert_eq!(reprogram.install.len(), 1);
+        assert_eq!(reprogram.install[0].new_base, 0xd000_0000);
         assert_eq!(cfg.read_reg(BAR0_REG), 0xd000_0000);
 
         // An 8 GiB BAR has no writable address bit in its low half and
@@ -1579,8 +1575,8 @@ mod tests {
         assert!(reprogram.is_empty());
         assert_eq!(cfg.get_bar_addr(2), 0x8_0000_0000);
         let reprogram = cfg.write_config_register(BAR0_REG + 3, 0, &0xbu32.to_le_bytes());
-        assert_eq!(reprogram.len(), 1);
-        assert_eq!(reprogram[0].new_base, 0xa_0000_0000);
+        assert_eq!(reprogram.install.len(), 1);
+        assert_eq!(reprogram.install[0].new_base, 0xa_0000_0000);
         assert_eq!(cfg.read_reg(BAR0_REG + 3), 0xa);
         assert_eq!(cfg.get_bar_addr(2), 0xa_0000_0000);
 
@@ -1613,8 +1609,8 @@ mod tests {
 
         // The bits below the size stay writable, as in the older version.
         let reprogram = cfg.write_config_register(BAR0_REG, 0, &0xc008_0000u32.to_le_bytes());
-        assert_eq!(reprogram.len(), 1);
-        assert_eq!(reprogram[0].new_base, 0xc008_0000);
+        assert_eq!(reprogram.install.len(), 1);
+        assert_eq!(reprogram.install[0].new_base, 0xc008_0000);
         assert_eq!(cfg.read_reg(BAR0_REG), 0xc008_0000);
     }
 
@@ -1692,11 +1688,10 @@ mod tests {
 
         let reprogram = cfg.write_config_register(BAR0_REG + 1, 0, &0xe000_0000u32.to_le_bytes());
 
-        assert_eq!(reprogram.len(), 1);
-        assert_eq!(reprogram[0].bar_idx, Some(1));
-        assert_eq!(reprogram[0].old_base, 0xd000_0000);
-        assert_eq!(reprogram[0].new_base, 0xe000_0000);
-        assert_eq!(reprogram[0].len, RELOC_BAR_SIZE);
+        assert_eq!(reprogram.install.len(), 1);
+        assert_eq!(reprogram.install[0].bar_idx, 1);
+        assert_eq!(reprogram.release[0].bar_idx, 1);
+        assert_eq!(reprogram.install[0].new_base, 0xe000_0000);
     }
 
     #[test]
@@ -1706,16 +1701,16 @@ mod tests {
         add_reloc_bar(&mut cfg, 1, 0xd000_0000);
 
         let aliased = cfg.write_config_register(BAR0_REG, 0, &0xd000_0000u32.to_le_bytes());
-        assert_eq!(aliased.len(), 1);
-        assert_eq!(aliased[0].bar_idx, Some(0));
+        assert_eq!(aliased.install.len(), 1);
+        assert_eq!(aliased.install[0].bar_idx, 0);
         assert_eq!(cfg.get_bar_addr(0), cfg.get_bar_addr(1));
 
         let reprogram = cfg.write_config_register(BAR0_REG + 1, 0, &0xe000_0000u32.to_le_bytes());
 
-        assert_eq!(reprogram.len(), 1);
-        assert_eq!(reprogram[0].bar_idx, Some(1));
-        assert_eq!(reprogram[0].old_base, 0xd000_0000);
-        assert_eq!(reprogram[0].new_base, 0xe000_0000);
+        assert_eq!(reprogram.install.len(), 1);
+        assert_eq!(reprogram.install[0].bar_idx, 1);
+        assert_eq!(reprogram.release[0].bar_idx, 1);
+        assert_eq!(reprogram.install[0].new_base, 0xe000_0000);
         assert_eq!(cfg.get_bar_addr(0), 0xd000_0000);
     }
 
@@ -1741,10 +1736,10 @@ mod tests {
         // The high bar address triggers 64-bit bar move.
         let reprogram = cfg.write_config_register(BAR0_REG + 1, 0, &8u32.to_le_bytes());
 
-        assert_eq!(reprogram.len(), 1);
-        assert_eq!(reprogram[0].bar_idx, Some(0));
-        assert_eq!(reprogram[0].old_base, 0x4_0000_0000);
-        assert_eq!(reprogram[0].new_base, 0x8_0000_0000);
+        assert_eq!(reprogram.install.len(), 1);
+        assert_eq!(reprogram.install[0].bar_idx, 0);
+        assert_eq!(reprogram.release[0].bar_idx, 0);
+        assert_eq!(reprogram.install[0].new_base, 0x8_0000_0000);
     }
 
     #[test]
@@ -1762,10 +1757,10 @@ mod tests {
 
         let reprogram = cfg.write_config_register(ROM_BAR_REG, 0, &0xf100_0000u32.to_le_bytes());
 
-        assert_eq!(reprogram.len(), 1);
-        assert_eq!(reprogram[0].bar_idx, Some(ROM_BAR_IDX));
-        assert_eq!(reprogram[0].old_base, 0xf000_0000);
-        assert_eq!(reprogram[0].new_base, 0xf100_0000);
+        assert_eq!(reprogram.install.len(), 1);
+        assert_eq!(reprogram.install[0].bar_idx, ROM_BAR_IDX);
+        assert_eq!(reprogram.release[0].bar_idx, ROM_BAR_IDX);
+        assert_eq!(reprogram.install[0].new_base, 0xf100_0000);
     }
 
     fn restore_legacy(cfg: &PciConfiguration) -> Vec<BarReprogrammingParams> {
@@ -1896,11 +1891,12 @@ mod tests {
         }
         let pending =
             cfg.write_config_register(COMMAND_REG, 0, &COMMAND_REG_MEMORY_SPACE_MASK.to_le_bytes());
-        assert_eq!(pending.len(), 2);
-        for (idx, param) in pending.iter().enumerate() {
-            assert_eq!(param.bar_idx, Some(idx));
-            assert_eq!(param.old_base, 0xc000_0000 + idx as u64 * 0x1000_0000);
-            assert_eq!(param.new_base, cfg.get_bar_addr(idx));
+        assert_eq!(pending.release.len(), 2);
+        assert_eq!(pending.install.len(), 2);
+        for (idx, (release, install)) in pending.release.iter().zip(&pending.install).enumerate() {
+            assert_eq!(release.bar_idx, idx);
+            assert_eq!(install.bar_idx, idx);
+            assert_eq!(install.new_base, cfg.get_bar_addr(idx));
         }
     }
 
@@ -1915,49 +1911,6 @@ mod tests {
         assert!(cfg.write_config_register(
             COMMAND_REG, 0, &COMMAND_REG_MEMORY_SPACE_MASK.to_le_bytes(),
         ).is_empty());
-    }
-
-    #[test]
-    fn pending_bar_moves_wait_for_their_decoding() {
-        let mut cfg = reloc_config(None);
-        let io_bar = PciBarConfiguration::new(
-            0,
-            0x100,
-            PciBarRegionType::IoRegion,
-            PciBarPrefetchable::NotPrefetchable,
-        );
-        cfg.add_pci_bar(&io_bar).unwrap();
-        let mem_bar = PciBarConfiguration::new(
-            1,
-            RELOC_BAR_SIZE,
-            PciBarRegionType::Memory32BitRegion,
-            PciBarPrefetchable::NotPrefetchable,
-        );
-        cfg.add_pci_bar(&mem_bar).unwrap();
-
-        // The guest assigns both unassigned BARs with decoding disabled.
-        assert!(
-            cfg.write_config_register(BAR0_REG, 0, &0xc001u32.to_le_bytes())
-                .is_empty()
-        );
-        assert!(
-            cfg.write_config_register(BAR0_REG + 1, 0, &0xd000_0000u32.to_le_bytes())
-                .is_empty()
-        );
-
-        let mem =
-            cfg.write_config_register(COMMAND_REG, 0, &COMMAND_REG_MEMORY_SPACE_MASK.to_le_bytes());
-        assert_eq!(mem.len(), 1);
-        assert_eq!(mem[0].bar_idx, Some(1));
-        assert_eq!(mem[0].old_base, 0);
-        assert_eq!(mem[0].new_base, 0xd000_0000);
-
-        let command = COMMAND_REG_MEMORY_SPACE_MASK | COMMAND_REG_IO_SPACE_MASK;
-        let io = cfg.write_config_register(COMMAND_REG, 0, &command.to_le_bytes());
-        assert_eq!(io.len(), 1);
-        assert_eq!(io[0].bar_idx, Some(0));
-        assert_eq!(io[0].old_base, 0);
-        assert_eq!(io[0].new_base, 0xc000);
     }
 
     #[test]
