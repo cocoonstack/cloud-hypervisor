@@ -137,8 +137,8 @@ use vm_memory::guest_memory::FileOffset;
 use vm_memory::{Address, GuestAddress, GuestMemoryRegion, MmapRegion, mmap};
 use vm_migration::protocol::MemoryRangeTable;
 use vm_migration::{
-    Migratable, MigratableError, Pausable, Snapshot, SnapshotData, Snapshottable, Transportable,
-    snapshot_from_id, state_from_id,
+    DiffSnapshotError, Migratable, MigratableError, Pausable, Snapshot, SnapshotData,
+    Snapshottable, Transportable, snapshot_from_id, state_from_id,
 };
 use vm_virtio::{AccessPlatform, VirtioDeviceType};
 use vmm_sys_util::errno;
@@ -998,6 +998,9 @@ pub struct DeviceManager {
     // information for filling the ACPI VIOT table.
     iommu_attached_devices: Option<(PciBdf, Vec<PciBdf>)>,
 
+    dirty_logging: bool,
+    ejected_while_dirty_logging: bool,
+
     // Emulated SMMUv3s, keyed by the physical SMMUv3 they sit on top of, as
     // one is created per physical SMMUv3.
     #[cfg(target_arch = "aarch64")]
@@ -1356,6 +1359,8 @@ impl DeviceManager {
             iommu_device: None,
             iommu_mapping: None,
             iommu_attached_devices: None,
+            dirty_logging: false,
+            ejected_while_dirty_logging: false,
             #[cfg(target_arch = "aarch64")]
             smmuv3s: BTreeMap::new(),
             pci_segments: pci_segments.into_boxed_slice(),
@@ -5494,6 +5499,15 @@ impl DeviceManager {
         Ok(())
     }
 
+    fn migratable_devices(&self) -> Vec<(String, Arc<Mutex<dyn Migratable>>)> {
+        self.device_tree
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, node)| Some((id.clone(), node.migratable.clone()?)))
+            .collect()
+    }
+
     pub fn eject_device(&mut self, pci_segment_id: u16, device_id: u8) -> DeviceManagerResult<()> {
         info!("Ejecting device_id = {device_id} on segment_id={pci_segment_id}");
 
@@ -5503,6 +5517,8 @@ impl DeviceManager {
         if !self.is_iommu_device_removable(pci_device_bdf) {
             return Err(DeviceManagerError::InvalidIommuRemove(pci_device_bdf));
         }
+
+        self.ejected_while_dirty_logging |= self.dirty_logging;
 
         let (pci_device_handle, id) = {
             // Clone the node so a failed bus removal leaves it in the device tree.
@@ -6401,7 +6417,21 @@ impl Snapshottable for DeviceManager {
 impl Transportable for DeviceManager {}
 
 impl Migratable for DeviceManager {
+    fn check_diff_snapshot(&self) -> result::Result<(), MigratableError> {
+        if self.ejected_while_dirty_logging {
+            return Err(MigratableError::Snapshot(
+                DiffSnapshotError::DeviceEjected.into(),
+            ));
+        }
+        for (_, migratable) in self.migratable_devices() {
+            migratable.lock().unwrap().check_diff_snapshot()?;
+        }
+        Ok(())
+    }
+
     fn start_dirty_log(&mut self) -> result::Result<(), MigratableError> {
+        self.dirty_logging = true;
+        self.ejected_while_dirty_logging = false;
         for (id, device_node) in self.device_tree.lock().unwrap().iter() {
             if let Some(migratable) = &device_node.migratable {
                 match migratable.lock().unwrap().start_dirty_log() {
@@ -6420,18 +6450,15 @@ impl Migratable for DeviceManager {
     }
 
     fn stop_dirty_log(&mut self) -> result::Result<(), MigratableError> {
-        for (id, device_node) in self.device_tree.lock().unwrap().iter() {
-            if let Some(migratable) = &device_node.migratable {
-                match migratable.lock().unwrap().stop_dirty_log() {
-                    Ok(()) => {}
-                    Err(MigratableError::StopDirtyLog(source)) => {
-                        return Err(MigratableError::StopDirtyLogComponent {
-                            id: id.clone(),
-                            source,
-                        });
-                    }
-                    Err(e) => return Err(e),
+        self.dirty_logging = false;
+        self.ejected_while_dirty_logging = false;
+        for (id, migratable) in self.migratable_devices() {
+            match migratable.lock().unwrap().stop_dirty_log() {
+                Ok(()) => {}
+                Err(MigratableError::StopDirtyLog(source)) => {
+                    return Err(MigratableError::StopDirtyLogComponent { id, source });
                 }
+                Err(e) => return Err(e),
             }
         }
         Ok(())

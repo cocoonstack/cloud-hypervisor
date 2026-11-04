@@ -22,7 +22,10 @@ use virtio_queue::{Queue, QueueT};
 use vm_allocator::{GuestMemoryNotification, GuestRegion};
 use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
 use vm_memory::{Address, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion};
-use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
+use vm_migration::{
+    DiffSnapshotError, Migratable, MigratableError, Pausable, Snapshot, Snapshottable,
+    Transportable,
+};
 use vm_virtio::AccessPlatform;
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::ioctl::ioctl;
@@ -556,6 +559,12 @@ impl Snapshottable for Vdpa {
 impl Transportable for Vdpa {}
 
 impl Migratable for Vdpa {
+    fn check_diff_snapshot(&self) -> result::Result<(), MigratableError> {
+        Err(MigratableError::Snapshot(
+            DiffSnapshotError::Vdpa(self.id.clone()).into(),
+        ))
+    }
+
     fn notify_started_migration(&mut self) -> result::Result<(), MigratableError> {
         if self.backend_features & (1 << VHOST_BACKEND_F_RESUME) == 0 {
             warn!(
