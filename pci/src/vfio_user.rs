@@ -21,7 +21,10 @@ use vm_device::Resource;
 use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
 use vm_device::interrupt::{InterruptManager, InterruptSourceGroup, MsiIrqGroupConfig};
 use vm_memory::{Address, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion};
-use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
+use vm_migration::{
+    DiffSnapshotError, Migratable, MigratableError, Pausable, Snapshot, Snapshottable,
+    Transportable,
+};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::vfio::{
@@ -459,7 +462,13 @@ impl Snapshottable for VfioUserPciDevice {
     }
 }
 impl Transportable for VfioUserPciDevice {}
-impl Migratable for VfioUserPciDevice {}
+impl Migratable for VfioUserPciDevice {
+    fn check_diff_snapshot(&self) -> result::Result<(), MigratableError> {
+        Err(MigratableError::Snapshot(
+            DiffSnapshotError::VfioUser(self.id.clone()).into(),
+        ))
+    }
+}
 
 pub struct VfioUserDmaMapping<M: GuestAddressSpace> {
     client: Arc<Mutex<Client>>,

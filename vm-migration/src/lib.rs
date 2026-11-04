@@ -23,6 +23,21 @@ pub mod protocol;
 pub mod tls;
 
 #[derive(Error, Debug)]
+pub enum DiffSnapshotError {
+    #[error("A device was ejected during the snapshot series")]
+    DeviceEjected,
+
+    #[error("VFIO device {0} behind a virtual IOMMU does not support dirty tracking")]
+    VfioBehindIommu(String),
+
+    #[error("vfio-user device {0} does not track dirty pages")]
+    VfioUser(String),
+
+    #[error("vDPA device {0} does not track dirty pages")]
+    Vdpa(String),
+}
+
+#[derive(Error, Debug)]
 pub enum UffdError {
     #[error("Snapshot ranges are not page-aligned")]
     UnalignedRanges,
@@ -392,6 +407,10 @@ pub trait Migratable: Send + Pausable + Snapshottable + Transportable {
 
     fn dirty_log(&mut self) -> result::Result<MemoryRangeTable, MigratableError> {
         Ok(MemoryRangeTable::default())
+    }
+
+    fn check_diff_snapshot(&self) -> result::Result<(), MigratableError> {
+        Ok(())
     }
 
     fn notify_started_migration(&mut self) -> result::Result<(), MigratableError> {
