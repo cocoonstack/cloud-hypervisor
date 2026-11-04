@@ -2660,6 +2660,12 @@ impl RequestHandler for Vmm {
                 // the first diff of a series is a full baseline
                 let effective_diff = requested_diff && self.snapshot_series.is_some();
                 if requested_diff {
+                    if let Err(e) = vm.check_diff_snapshot() {
+                        if self.snapshot_series.take().is_some() {
+                            let _ = vm.stop_dirty_log();
+                        }
+                        return Err(VmError::Snapshot(e));
+                    }
                     let layout = vm
                         .memory_range_table(MemoryRangePolicy::SkipPersisted)
                         .map_err(VmError::Snapshot)?;
@@ -3121,6 +3127,9 @@ impl RequestHandler for Vmm {
                         flatten_error_chain_to_string(e)
                     );
                 })?;
+                if self.snapshot_series.take().is_some() {
+                    let _ = vm.stop_dirty_log();
+                }
                 serde_json::to_vec(&info)
                     .map(Some)
                     .map_err(VmError::SerializeJson)
@@ -3179,6 +3188,9 @@ impl RequestHandler for Vmm {
                         flatten_error_chain_to_string(e)
                     );
                 })?;
+                if self.snapshot_series.take().is_some() {
+                    let _ = vm.stop_dirty_log();
+                }
                 Ok(())
             }
             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
