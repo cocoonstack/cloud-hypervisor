@@ -245,11 +245,18 @@ Current constraints for `memory_restore_mode=copyonwrite`:
   copy-on-write region stays file-backed forever, so truncating it delivers a
   synchronous `SIGBUS` and any in-place edit corrupts the guest. The length
   check only rejects a file that is already short at restore time.
-- `virtio-balloon` operates normally. Balloon inflation uses `MADV_DONTNEED`,
-  which is valid on the private file mapping: the kernel releases the private
-  page copies and the host reclaims the memory. A released page reads from the
-  snapshot file again on the next access. The guest must not expect specific
-  content in a page that returns from the balloon, so this is correct.
+- `virtio-balloon` operates normally. The balloon maps new anonymous memory
+  over each 2 MiB-aligned block of a free page report, and over each 2 MiB
+  block that the guest inflates completely. The host reclaims the memory, and
+  the guest gets zero-filled pages back without a read from the snapshot file.
+  The other released memory (the parts of a range below 2 MiB, and partly
+  inflated blocks) uses `MADV_DONTNEED`: the kernel releases the private page
+  copies, and a released page reads from the snapshot file again on the next
+  access. The guest must not expect specific content in a page that returns
+  from the balloon, so both are correct. Each remapped block can be a separate
+  mapping: if the guest releases alternate 2 MiB blocks, the default
+  `vm.max_map_count` is sufficient for guests up to about 100 GiB. If the
+  anonymous mapping fails, the balloon uses `MADV_DONTNEED` for that block.
   (`pvmemcontrol` differs: it issues operations that are only valid on
   anonymous memory, which is why it is on the fallback list above.)
 - A snapshot of a VM restored this way copies the restore source with a
